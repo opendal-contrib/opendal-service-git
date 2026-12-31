@@ -44,6 +44,8 @@ This service can be used to:
   instead. Directories have no ETag.
 - LFS resolution requires an HTTPS repository URL without userinfo, a query,
   or a fragment. Use the username and password options for authentication.
+- Configured credentials are not sent over plain HTTP; gix rejects credential
+  use for an `http://` remote. Use HTTPS for authenticated remotes.
 - Git fetches over HTTP use gix's HTTP transport, bypassing OpenDAL's configured
   `HttpTransport` and its per-request logging, concurrency limits, and proxy
   settings. Service layers still wrap the Git operator's storage operations.

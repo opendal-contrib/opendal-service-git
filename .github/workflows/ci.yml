@@ -56,8 +56,14 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Unit and doc tests
-        run: cargo test
+      - name: Unit tests
+        run: cargo test --lib
+
+      - name: Local Git fixture behavior tests
+        run: cargo test --test local_fixture
+
+      - name: Doc tests
+        run: cargo test --doc
 
       - name: Check rustdoc
         if: matrix.toolchain == 'stable'
