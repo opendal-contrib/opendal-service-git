@@ -294,10 +294,13 @@ fn serve_connection(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&request.body)?;
-    }
-    let output = child.wait_with_output()?;
+    let write_result = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(&request.body),
+        None => Ok(()),
+    };
+    let output = child.wait_with_output();
+    write_result?;
+    let output = output?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         log.lock()
@@ -539,13 +542,18 @@ async fn local_path_reads_head_and_lfs_pointer_behavior() {
     assert!(pointer.starts_with(b"version https://git-lfs.github.com/spec/v1\n"));
     assert!(pointer.ends_with(format!("oid sha256:{LFS_OID}\nsize 4\n").as_bytes()));
 
-    let resolving = Operator::new(Git::default().repository(repository))
+    let file_repository = file_url(&fixture.source);
+    let resolving = Operator::new(Git::default().repository(&file_repository))
         .expect("build git operator with default LFS resolution");
     let err = resolving
         .read("model.bin")
         .await
-        .expect_err("LFS resolution requires HTTPS");
+        .expect_err("file:// repository must reject LFS resolution");
     assert_eq!(err.kind(), ErrorKind::ConfigInvalid);
+    assert_eq!(
+        err.message(),
+        "LFS resolution requires an https repository URL"
+    );
 }
 
 #[tokio::test]

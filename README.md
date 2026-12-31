@@ -76,14 +76,25 @@ on an ephemeral loopback port. Tests require `git` on `PATH` (including
 `git http-backend`) and need no network access, credentials, tokens, or an
 Apache OpenDAL checkout.
 
+The loopback fixture binds `127.0.0.1`. gix's reqwest-based HTTP transport
+honors system proxy variables, so when `HTTP_PROXY`, `HTTPS_PROXY`, or
+`ALL_PROXY` is set, exclude loopback in `NO_PROXY` (or `no_proxy` when
+`NO_PROXY` is unset) while preserving existing exclusions:
+
+```shell
+export NO_PROXY="${NO_PROXY:-${no_proxy:-}}"
+export NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1,localhost"
+cargo test --test local_fixture
+```
+
 `.env.example` lists the sample `OPENDAL_GIT_*` variables used by OpenDAL's
 environment-driven test harness. This crate does not load `.env` files
 automatically: pass the values to `Git::default()` or pass the lowercase option
 names (`repository`, `username`, `password`, `reference`, `root`,
-`resolve_lfs`) to `Operator::via_iter("git", options)`. For a local check, point `repository`
-at a temporary repository using a path or `file://` URL and use
-`resolve_lfs=false` when reading LFS pointers; LFS resolution and authenticated
-remotes require HTTPS.
+`resolve_lfs`) to `Operator::via_iter("git", options)`. For a local check, point
+`repository` at a temporary repository using a path or `file://` URL and use
+`resolve_lfs=false` when reading LFS pointers. LFS resolution requires an
+HTTPS repository URL; authenticated remotes also require HTTPS.
 
 ## Documentation
 

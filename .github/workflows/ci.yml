@@ -60,7 +60,14 @@ jobs:
         run: cargo test --lib
 
       - name: Local Git fixture behavior tests
-        run: cargo test --test local_fixture
+        run: |
+          existing="${NO_PROXY:-}"
+          if [ -n "${no_proxy:-}" ] && [ "${no_proxy}" != "$existing" ]; then
+            existing="${existing:+$existing,}${no_proxy}"
+          fi
+          export NO_PROXY="${existing:+$existing,}127.0.0.1,localhost"
+          export no_proxy="$NO_PROXY"
+          cargo test --test local_fixture
 
       - name: Doc tests
         run: cargo test --doc
