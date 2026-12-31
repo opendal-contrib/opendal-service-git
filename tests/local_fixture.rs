@@ -136,6 +136,7 @@ fn git(dir: &Path, config: &Path, args: &[&str]) -> String {
 struct Request {
     method: String,
     target: String,
+    authorization_present: bool,
     headers: HashMap<String, String>,
     body: Vec<u8>,
 }
@@ -222,10 +223,9 @@ fn serve_connection(
     let Some(request) = read_request(&mut stream)? else {
         return Ok(());
     };
-    let authorization = request.headers.get("authorization");
     log.lock().expect("request log lock").push(format!(
-        "{} {} authorization={:?}",
-        request.method, request.target, authorization
+        "{} {} authorization_present={}",
+        request.method, request.target, request.authorization_present
     ));
 
     if require_auth {
@@ -358,9 +358,15 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing request target"))?
         .to_string();
     let mut headers = HashMap::new();
+    let mut authorization_present = false;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            let name = name.trim().to_ascii_lowercase();
+            if name == "authorization" {
+                authorization_present = true;
+                continue;
+            }
+            headers.insert(name, value.trim().to_string());
         }
     }
     if headers
@@ -398,6 +404,7 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
     Ok(Some(Request {
         method,
         target,
+        authorization_present,
         headers,
         body,
     }))
@@ -638,11 +645,52 @@ async fn loopback_http_refuses_credentials_in_clear_text() {
         .expect_err("gix must reject credentials over plain HTTP");
     assert_eq!(err.kind(), ErrorKind::Unexpected);
     let requests = server.requests();
-    assert!(!requests.is_empty(), "{requests:?}");
-    for request in requests {
+    let http_requests: Vec<_> = requests
+        .iter()
+        .filter(|line| line.starts_with("GET ") || line.starts_with("POST "))
+        .collect();
+    assert!(!http_requests.is_empty(), "{requests:?}");
+    for request in http_requests {
         assert!(
-            !request.contains("authorization=Some"),
+            request.ends_with("authorization_present=false"),
             "credentials were sent over HTTP: {request}"
+        );
+    }
+}
+
+#[test]
+fn loopback_fixture_records_only_authorization_presence() {
+    let fixture = GitFixture::new();
+    let server = GitHttpServer::start(fixture.temp.path(), false);
+    let mut stream = TcpStream::connect(server.addr).expect("connect to fixture HTTP server");
+    stream
+        .write_all(
+            b"GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\n\
+              Host: 127.0.0.1\r\n\
+              Authorization: Bearer synthetic-fixture-token\r\n\
+              Connection: close\r\n\r\n",
+        )
+        .expect("write request");
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .expect("read fixture HTTP response");
+    assert!(
+        response.starts_with(b"HTTP/1.1 200 OK\r\n"),
+        "unexpected fixture response"
+    );
+    let requests = server.requests();
+    assert!(
+        requests.iter().any(|line| {
+            line.starts_with("GET /repo.git/info/refs?service=git-upload-pack")
+                && line.ends_with("authorization_present=true")
+        }),
+        "{requests:?}"
+    );
+    for line in requests {
+        assert!(
+            !line.contains("synthetic-fixture-token"),
+            "authorization value leaked into fixture request log"
         );
     }
 }
