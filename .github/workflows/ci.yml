@@ -56,8 +56,21 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Unit and doc tests
-        run: cargo test
+      - name: Unit tests
+        run: cargo test --lib
+
+      - name: Local Git fixture behavior tests
+        run: |
+          existing="${NO_PROXY:-}"
+          if [ -n "${no_proxy:-}" ] && [ "${no_proxy}" != "$existing" ]; then
+            existing="${existing:+$existing,}${no_proxy}"
+          fi
+          export NO_PROXY="${existing:+$existing,}127.0.0.1,localhost"
+          export no_proxy="$NO_PROXY"
+          cargo test --test local_fixture
+
+      - name: Doc tests
+        run: cargo test --doc
 
       - name: Check rustdoc
         if: matrix.toolchain == 'stable'

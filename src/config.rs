@@ -106,13 +106,35 @@ impl opendal_core::Configurator for GitConfig {
 #[cfg(test)]
 mod tests {
     use opendal_core::Builder;
+    use opendal_core::Configurator;
 
     use super::*;
+
+    #[test]
+    fn parses_optional_credentials_reference_and_lfs() {
+        let config = GitConfig::from_iter([
+            ("repository".to_string(), "file:///repo".to_string()),
+            ("username".to_string(), "fixture-user".to_string()),
+            ("password".to_string(), "fixture-password".to_string()),
+            ("reference".to_string(), "release".to_string()),
+            ("root".to_string(), "/dir".to_string()),
+            ("resolve_lfs".to_string(), "false".to_string()),
+        ])
+        .unwrap();
+        assert_eq!(config.repository, "file:///repo");
+        assert_eq!(config.username.as_deref(), Some("fixture-user"));
+        assert_eq!(config.password.as_deref(), Some("fixture-password"));
+        assert_eq!(config.reference.as_deref(), Some("release"));
+        assert_eq!(config.root.as_deref(), Some("/dir"));
+        assert_eq!(config.resolve_lfs, Some(false));
+    }
 
     #[test]
     fn debug_omits_repository_url() {
         let builder = GitBuilder::default()
             .repository("https://repo-user-marker@repo.invalid/project?view=repo-query-marker")
+            .username("fixture-user")
+            .password("fixture-password-marker")
             .reference("refs/heads/diagnostics");
         for rendered in [
             format!("{:?}", builder.config),
@@ -122,6 +144,7 @@ mod tests {
             assert!(rendered.contains("refs/heads/diagnostics"), "{rendered}");
             assert!(!rendered.contains("repo-user-marker"), "{rendered}");
             assert!(!rendered.contains("repo-query-marker"), "{rendered}");
+            assert!(!rendered.contains("fixture-password-marker"), "{rendered}");
         }
     }
 }
