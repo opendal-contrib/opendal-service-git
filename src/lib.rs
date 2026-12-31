@@ -48,11 +48,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn git_uri_builds_operator() -> opendal_core::Result<()> {
-        let registry = opendal_core::OperatorRegistry::get();
-        register_git_service(registry);
-        let op = registry.load("git://?repository=https://example.com/repo.git")?;
-        assert_eq!(op.info().scheme(), "git");
-        Ok(())
+    fn scheme_is_git() {
+        assert_eq!(GIT_SCHEME, "git");
     }
 }

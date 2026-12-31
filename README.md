@@ -1,5 +1,10 @@
 # Apache OpenDAL™ Git Service
 
+[![CI](https://github.com/opendal-contrib/opendal-service-git/actions/workflows/ci.yml/badge.svg)](https://github.com/opendal-contrib/opendal-service-git/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/opendal-contrib/opendal-service-git/blob/main/LICENSE)
+
+> **Note:** This project is maintained by the Apache OpenDAL™ PMC as a community-supported out-of-tree component under `opendal-contrib`. It is developed and released independently outside the Apache Software Foundation (ASF) release process. Apache OpenDAL, OpenDAL, and Apache are trademarks of the Apache Software Foundation.
+
 `opendal-service-git` provides read-only access to a Git repository at a fixed
 reference with optional Git LFS resolution. The crate and the `opendal`
 `services-git` feature require Rust 1.95 or later.
@@ -9,17 +14,6 @@ immutable snapshot. It uses a temporary Git object database and does not create
 or update a working tree. `HEAD` uses a shallow clone; an explicit branch, tag,
 or commit uses a full clone.
 
-## Use through `opendal`
-
-Applications can enable this service through the `opendal` facade with the
-`services-git` feature:
-
-```shell
-cargo add opendal --features services-git
-```
-
-The service is available as `opendal::services::Git`. Configure the builder,
-then pass it to `opendal::Operator::new`.
 
 ## Use with `opendal-core`
 
@@ -73,4 +67,4 @@ within a Tokio runtime.
 
 ## License
 
-Licensed under the Apache License, Version 2.0.
+Licensed under the Apache License, Version 2.0. See [LICENSE](https://github.com/opendal-contrib/opendal-service-git/blob/main/LICENSE) and [NOTICE](https://github.com/opendal-contrib/opendal-service-git/blob/main/NOTICE).

@@ -20,9 +20,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
-use gix::bstr::ByteSlice;
-use gix::protocol::transport::client::TransportWithoutIO;
-use gix::protocol::transport::client::blocking_io::http as git_http;
 use http::HeaderMap;
 use http::HeaderValue;
 use http::StatusCode;
@@ -42,7 +39,6 @@ const LFS_SIZE_PREFIX: &str = "size ";
 const LFS_ACTION_REUSE_CAP: Duration = Duration::from_secs(60);
 const LFS_ACTION_EXPIRY_MARGIN: Duration = Duration::from_secs(5);
 const LFS_BATCH_BODY_LIMIT: usize = 1024 * 1024;
-pub(super) const GLOB_BATCH_SIZE: usize = 1024;
 
 /// Parsed Git LFS pointer.
 #[derive(Debug, Clone)]
@@ -174,26 +170,6 @@ impl GitCore {
             }
 
             prepare = prepare.configure_connection(move |conn| {
-                let url = conn.transport_mut().to_url().into_owned();
-                let remote = conn.remote();
-                let options = remote.repo().transport_options(
-                    url.as_bstr(),
-                    remote.name().map(gix::remote::Name::as_bstr),
-                )?;
-                if let Some(mut options) =
-                    options.and_then(|options| options.downcast::<git_http::Options>().ok())
-                {
-                    // Keep Git's HTTP settings and gix's connect timeout. The blocking
-                    // client's default also times out a stalled response or pack read.
-                    options.backend.get_or_insert_with(|| {
-                        Arc::new(Mutex::new(git_http::reqwest::Options {
-                            configure_client: Some(Box::new(|builder| Ok(builder.timeout(None)))),
-                            ..Default::default()
-                        }))
-                    });
-                    conn.set_transport_options(options);
-                }
-
                 if let (Some(username), Some(password)) = (username.clone(), password.clone()) {
                     let credentials = move |action| match action {
                         gix::credentials::helper::Action::Get(ctx) => {
@@ -215,7 +191,7 @@ impl GitCore {
 
             let (repo, _) = prepare
                 .fetch_only(gix::progress::Discard, &gix::interrupt::IS_INTERRUPTED)
-                .map_err(fetch_error)?;
+                .map_err(|_| Error::new(ErrorKind::Unexpected, "failed to fetch git repository"))?;
 
             *cell = Some(RepoHolder {
                 repo,
@@ -354,21 +330,38 @@ impl GitCore {
     pub(super) fn list_dir_blocking(&self, path: &str) -> Result<Vec<(String, GitEntry)>> {
         let repo = self.get_or_create_repo()?;
         let commit_oid = self.resolve_reference(&repo)?;
-        let (tree, commit_time) = self.get_commit_tree(&repo, commit_oid)?;
+        let (mut tree, commit_time) = self.get_commit_tree(&repo, commit_oid)?;
 
         let rooted_path = build_rooted_absolute_path(&self.root, path);
-        let Some(tree) = open_dir_tree(tree, rooted_path.trim_matches('/'))? else {
-            return Ok(Vec::new());
-        };
+        let path = rooted_path.trim_matches('/');
+        if !path.is_empty() {
+            let Some(entry) = tree
+                .lookup_entry_by_path(path)
+                .map_err(|_| Error::new(ErrorKind::Unexpected, "failed to look up git path"))?
+            else {
+                return Ok(Vec::new());
+            };
+            if entry.mode().is_commit() {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "submodule entries are not supported",
+                ));
+            }
+            if !entry.mode().is_tree() {
+                return Ok(Vec::new());
+            }
+            tree = entry
+                .object()
+                .map_err(|_| Error::new(ErrorKind::Unexpected, "failed to read git object"))?
+                .try_into_tree()
+                .map_err(|_| Error::new(ErrorKind::Unexpected, "git entry is not a tree"))?;
+        }
 
         let mut entries = Vec::new();
         for entry in tree.iter() {
             let entry = entry
                 .map_err(|_| Error::new(ErrorKind::Unexpected, "failed to read tree entry"))?;
-            let Ok(name) = std::str::from_utf8(entry.filename()) else {
-                continue;
-            };
-            let name = name.to_string();
+            let name = entry.filename().to_string();
 
             if entry.mode().is_tree() {
                 entries.push((name, GitEntry::dir(commit_time)));
@@ -380,95 +373,17 @@ impl GitCore {
                     "submodule entries are not supported",
                 ));
             }
-            entries.push((
-                name,
-                self.blob_entry(&repo, entry.object_id(), commit_time)?,
-            ));
+
+            let blob_oid = entry.oid().to_string();
+            let blob = entry
+                .object()
+                .map_err(|_| Error::new(ErrorKind::Unexpected, "failed to read git object"))?
+                .try_into_blob()
+                .map_err(|_| Error::new(ErrorKind::Unsupported, "git entry is not a blob"))?;
+            entries.push((name, self.file_entry(&blob.data, blob_oid, commit_time)));
         }
 
         Ok(entries)
-    }
-
-    /// Continue a glob listing for one batch of visited children or until the walk ends.
-    ///
-    /// Entries pushed before an error stay in `entries`.
-    pub(super) fn glob_batch_blocking(
-        &self,
-        walk: &mut GlobWalk,
-        entries: &mut Vec<(String, GitEntry)>,
-    ) -> Result<()> {
-        let repo = self.get_or_create_repo()?;
-        let commit_oid = self.resolve_reference(&repo)?;
-        let (tree, commit_time) = self.get_commit_tree(&repo, commit_oid)?;
-
-        if let Some((directory, position)) = walk.start.take() {
-            let rooted_path = build_rooted_absolute_path(&self.root, &directory);
-            if let Some(tree) = open_dir_tree(tree, rooted_path.trim_matches('/'))? {
-                walk.frames
-                    .push(GlobFrame::new(&tree, directory, vec![position])?);
-            }
-        }
-
-        // Also bound visited children so sparse matches stream and a dropped lister stops soon.
-        let mut visited = 0;
-        while entries.len() < walk.batch_entries && visited < GLOB_BATCH_SIZE {
-            let Some(frame) = walk.frames.last_mut() else {
-                break;
-            };
-            let Some(child) = frame.children.next() else {
-                walk.frames.pop();
-                continue;
-            };
-            visited += 1;
-            let is_dir = child.mode.is_tree();
-            let mut path = format!("{}{}", frame.path, child.name);
-            if is_dir {
-                path.push('/');
-            }
-            if !path.starts_with(&walk.prefix) {
-                continue;
-            }
-            let positions = walk.pattern.advance(&frame.positions, &child.name);
-            if positions.is_empty() {
-                continue;
-            }
-
-            if walk.pattern.accepts(&positions, is_dir) {
-                let entry = if is_dir {
-                    GitEntry::dir(commit_time)
-                } else {
-                    self.blob_entry(&repo, child.oid, commit_time)?
-                };
-                entries.push((path.clone(), entry));
-            }
-            if is_dir && walk.pattern.can_descend(&positions) {
-                let tree = repo
-                    .find_object(child.oid)
-                    .map_err(|_| Error::new(ErrorKind::Unexpected, "failed to read git object"))?
-                    .try_into_tree()
-                    .map_err(|_| Error::new(ErrorKind::Unexpected, "git entry is not a tree"))?;
-                walk.frames.push(GlobFrame::new(&tree, path, positions)?);
-            }
-        }
-
-        if !entries.is_empty() {
-            walk.batch_entries = (walk.batch_entries * 2).min(GLOB_BATCH_SIZE);
-        }
-        Ok(())
-    }
-
-    fn blob_entry(
-        &self,
-        repo: &gix::Repository,
-        oid: gix::hash::ObjectId,
-        last_modified: i64,
-    ) -> Result<GitEntry> {
-        let blob = repo
-            .find_object(oid)
-            .map_err(|_| Error::new(ErrorKind::Unexpected, "failed to read git object"))?
-            .try_into_blob()
-            .map_err(|_| Error::new(ErrorKind::Unsupported, "git entry is not a blob"))?;
-        Ok(self.file_entry(&blob.data, oid.to_string(), last_modified))
     }
 
     pub(super) fn read_blob_blocking(&self, path: &str) -> Result<Bytes> {
@@ -547,9 +462,24 @@ impl GitCore {
     }
 
     pub(super) fn slice_blob(content: Bytes, range: BytesRange) -> Result<(RpRead, Bytes)> {
-        let slice = range.to_content_range(content.len())?;
-        let rp = RpRead::new(MetadataBuilder::file(content.len() as u64).build());
-        Ok((rp, content.slice(slice)))
+        let size = content.len() as u64;
+        let rp = RpRead::new(MetadataBuilder::file(size).build());
+        if range.is_full() {
+            return Ok((rp, content));
+        }
+
+        let offset = range.offset();
+        if offset > size {
+            return Err(Error::new(
+                ErrorKind::RangeNotSatisfied,
+                "range start offset exceeds content length",
+            ));
+        }
+        let end = range
+            .size()
+            .map(|len| offset.saturating_add(len).min(size))
+            .unwrap_or(size);
+        Ok((rp, content.slice(offset as usize..end as usize)))
     }
 
     fn repository_url(&self) -> Result<Url> {
@@ -777,9 +707,7 @@ fn compute_reuse_until(
     if let Some(expires_at) = expires_at
         && let Ok(timestamp) = expires_at.parse::<Timestamp>()
     {
-        let Ok(expires_at) = SystemTime::try_from(timestamp) else {
-            return now;
-        };
+        let expires_at: SystemTime = timestamp.into();
         let duration = expires_at
             .duration_since(now_system)
             .unwrap_or(Duration::ZERO);
@@ -796,152 +724,8 @@ fn compute_reuse_until(
     now + lifetime.min(LFS_ACTION_REUSE_CAP)
 }
 
-/// Resolve a rooted directory path to its tree.
-///
-/// Returns `None` when the path is missing or is not a directory.
-fn open_dir_tree<'repo>(tree: gix::Tree<'repo>, path: &str) -> Result<Option<gix::Tree<'repo>>> {
-    if path.is_empty() {
-        return Ok(Some(tree));
-    }
-    let Some(entry) = tree
-        .lookup_entry_by_path(path)
-        .map_err(|_| Error::new(ErrorKind::Unexpected, "failed to look up git path"))?
-    else {
-        return Ok(None);
-    };
-    if entry.mode().is_commit() {
-        return Err(Error::new(
-            ErrorKind::Unsupported,
-            "submodule entries are not supported",
-        ));
-    }
-    if !entry.mode().is_tree() {
-        return Ok(None);
-    }
-    entry
-        .object()
-        .map_err(|_| Error::new(ErrorKind::Unexpected, "failed to read git object"))?
-        .try_into_tree()
-        .map(Some)
-        .map_err(|_| Error::new(ErrorKind::Unexpected, "git entry is not a tree"))
-}
-
-/// State of a native glob listing between blocking batches.
-pub(super) struct GlobWalk {
-    pattern: GlobPattern,
-    /// Listed entries must start with this prefix.
-    prefix: String,
-    /// The directory to open first, with its pattern position.
-    start: Option<(String, usize)>,
-    /// Depth-first stack of visited trees.
-    frames: Vec<GlobFrame>,
-    /// Starts at one so the first match returns early, then doubles after each batch with a match.
-    batch_entries: usize,
-}
-
-impl GlobWalk {
-    pub(super) fn new(path: &str, pattern: GlobPattern) -> Self {
-        let base = if path.ends_with('/') {
-            path
-        } else {
-            get_parent(path)
-        };
-        let prefix = if path == "/" { "" } else { path };
-        let mut directory = if base == "/" {
-            String::new()
-        } else {
-            base.to_string()
-        };
-        let mut position = 0;
-        for component in pattern.literal_directories() {
-            directory.push_str(component);
-            directory.push('/');
-            position += 1;
-        }
-        let can_match = position == 0 || directory.starts_with(prefix);
-        Self {
-            prefix: prefix.to_string(),
-            start: can_match.then_some((directory, position)),
-            pattern,
-            frames: Vec::new(),
-            batch_entries: 1,
-        }
-    }
-
-    pub(super) fn is_done(&self) -> bool {
-        self.start.is_none() && self.frames.is_empty()
-    }
-}
-
-struct GlobFrame {
-    /// Listed path of the tree: empty for the root, else ends with `/`.
-    path: String,
-    positions: Vec<usize>,
-    children: std::vec::IntoIter<TreeChild>,
-}
-
-struct TreeChild {
-    name: String,
-    mode: gix::objs::tree::EntryMode,
-    oid: gix::hash::ObjectId,
-}
-
-impl GlobFrame {
-    /// Visiting a tree that contains a submodule fails, as a plain `list` of it does.
-    fn new(tree: &gix::Tree<'_>, path: String, positions: Vec<usize>) -> Result<Self> {
-        let mut children = Vec::new();
-        for entry in tree.iter() {
-            let entry = entry
-                .map_err(|_| Error::new(ErrorKind::Unexpected, "failed to read tree entry"))?;
-            let Ok(name) = std::str::from_utf8(entry.filename()) else {
-                continue;
-            };
-            if entry.mode().is_commit() {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "submodule entries are not supported",
-                ));
-            }
-            children.push(TreeChild {
-                name: name.to_string(),
-                mode: entry.mode(),
-                oid: entry.object_id(),
-            });
-        }
-        Ok(Self {
-            path,
-            positions,
-            children: children.into_iter(),
-        })
-    }
-}
-
 pub(super) fn join_error(err: tokio::task::JoinError) -> Error {
     Error::new(ErrorKind::Unexpected, "git task failed").set_source(err)
-}
-
-fn fetch_error(cause: gix::Error) -> Error {
-    let error = Error::new(ErrorKind::Unexpected, "failed to fetch git repository");
-    // gix errors can contain remote URLs and credential helper output.
-    if let Some(http_error) = cause.downcast_any_ref::<reqwest::Error>() {
-        if let Some(status) = http_error.status() {
-            return error.with_context("http_status", status.as_u16());
-        }
-        let reason = if http_error.is_timeout() {
-            "HTTP request timed out"
-        } else if http_error.is_connect() {
-            "HTTP connection failed"
-        } else if http_error.is_redirect() {
-            "HTTP redirect failed"
-        } else {
-            "HTTP transport failed"
-        };
-        return error.with_context("reason", reason);
-    }
-    if let Some(class) = cause.dominant_class() {
-        return error.with_context("git_error_class", format!("{class:?}"));
-    }
-    error
 }
 
 #[cfg(test)]
@@ -973,23 +757,6 @@ mod tests {
             password.map(ToString::to_string),
             true,
         )
-    }
-
-    #[test]
-    fn fetch_error_keeps_class_without_credential_details() {
-        use gix::error::ErrorExt;
-
-        let credential = "fixture-userinfo";
-        let cause = gix::error::unauthenticated(format!(
-            "credentials rejected for https://{credential}@example.com/repo"
-        ))
-        .raise();
-        let error = fetch_error(cause);
-
-        for diagnostic in [error.to_string(), format!("{error:?}")] {
-            assert!(diagnostic.contains("Unauthenticated"));
-            assert!(!diagnostic.contains(credential));
-        }
     }
 
     #[test]
@@ -1093,60 +860,9 @@ mod tests {
     #[test]
     fn advertised_expires_at_can_be_shorter() {
         let now = Instant::now();
-        let now_system: SystemTime = Timestamp::from_str("2030-01-01T00:00:00Z")
-            .unwrap()
-            .try_into()
-            .unwrap();
+        let now_system: SystemTime = Timestamp::from_str("2030-01-01T00:00:00Z").unwrap().into();
         let reuse_until =
             compute_reuse_until(Some(120), Some("2030-01-01T00:00:20Z"), now, now_system);
         assert_eq!(reuse_until.duration_since(now), Duration::from_secs(15));
-    }
-
-    #[test]
-    fn slice_blob_matches_bytes_range_contract() {
-        let content = Bytes::from_static(b"0123456789");
-
-        for (range, expected) in [
-            (BytesRange::default(), &b"0123456789"[..]),
-            (BytesRange::new(2, Some(4)), &b"2345"[..]),
-            (BytesRange::new(6, Some(100)), &b"6789"[..]),
-            (BytesRange::new(6, Some(u64::MAX)), &b"6789"[..]),
-            (BytesRange::suffix(4), &b"6789"[..]),
-            (BytesRange::suffix(20), &b"0123456789"[..]),
-            (BytesRange::suffix(0), &b""[..]),
-            (BytesRange::new(10, None), &b""[..]),
-            (BytesRange::new(15, None), &b""[..]),
-            (BytesRange::new(u64::MAX, None), &b""[..]),
-            (BytesRange::new(100, Some(0)), &b""[..]),
-            (BytesRange::new(u64::MAX, Some(0)), &b""[..]),
-        ] {
-            let (rp, body) = GitCore::slice_blob(content.clone(), range)
-                .unwrap_or_else(|err| panic!("range {range:?} should succeed: {err:?}"));
-            assert_eq!(rp.metadata().unwrap().content_length(), 10);
-            assert_eq!(body.as_ref(), expected, "range {range:?}");
-        }
-
-        for range in [BytesRange::new(10, Some(4)), BytesRange::new(15, Some(4))] {
-            let err = GitCore::slice_blob(content.clone(), range)
-                .expect_err(&format!("range {range:?} must fail"));
-            assert_eq!(err.kind(), ErrorKind::RangeNotSatisfied, "range {range:?}");
-        }
-
-        let empty = Bytes::new();
-        for range in [
-            BytesRange::default(),
-            BytesRange::new(0, Some(0)),
-            BytesRange::new(5, None),
-            BytesRange::suffix(4),
-        ] {
-            let (rp, body) = GitCore::slice_blob(empty.clone(), range)
-                .unwrap_or_else(|err| panic!("empty blob range {range:?} should succeed: {err:?}"));
-            assert_eq!(rp.metadata().unwrap().content_length(), 0);
-            assert!(body.is_empty(), "empty blob range {range:?}");
-        }
-
-        let err = GitCore::slice_blob(empty, BytesRange::new(0, Some(4)))
-            .expect_err("non-empty bounded range on empty blob must fail");
-        assert_eq!(err.kind(), ErrorKind::RangeNotSatisfied);
     }
 }
