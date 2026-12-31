@@ -44,5 +44,6 @@ url = "2.5"
 
 [dev-dependencies]
 futures = { version = "0.3", default-features = false, features = ["std"] }
+opendal-core = { version = "0.60.0", default-features = false, features = ["auto-simulate"] }
 sha2 = "0.11.0"
 tokio = { version = "1.52", default-features = false, features = ["macros", "rt-multi-thread"] }
