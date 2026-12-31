@@ -13,12 +13,15 @@
 # limitations under the License.
 
 [package]
-description = "Community-supported Git service implementation for Apache OpenDAL"
+description = "Community-maintained Git service for Apache OpenDAL"
 name = "opendal-service-git"
 readme = "README.md"
 
 edition = "2024"
 homepage = "https://github.com/opendal-contrib/opendal-service-git"
+documentation = "https://docs.rs/opendal-service-git"
+keywords = ["opendal", "git", "lfs", "storage"]
+categories = ["filesystem", "web-programming"]
 license = "Apache-2.0"
 repository = "https://github.com/opendal-contrib/opendal-service-git"
 rust-version = "1.95"

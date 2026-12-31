@@ -3,3 +3,12 @@ Copyright 2023-2026 The Apache Software Foundation
 
 This product includes software developed at
 The Apache Software Foundation (http://www.apache.org/).
+
+opendal-service-git is an independent community-maintained project developed
+and released outside the Apache Software Foundation (ASF). It is derived
+from the Apache OpenDAL Git service.
+
+The Apache OpenDAL PMC does not maintain, audit, endorse, provide user support, or handle security/CVE reports for this project.
+
+Apache OpenDAL, OpenDAL, and Apache are trademarks of the Apache Software
+Foundation.
